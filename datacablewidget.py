@@ -15,7 +15,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, Gdk, GLib
 
-VERSION = "2.0"
+VERSION = "2.1"
 CFG_DIR = os.path.expanduser("~/.config")
 CFG_PATH = os.path.join(CFG_DIR, "datacablewidget.json")
 LOG = os.path.expanduser("~/datacablewidget.log")
@@ -62,8 +62,9 @@ def log(msg):
 # ---------------- backend ----------------
 
 def scan():
+    # device entries only (2-1.1), not interfaces (2-1.1:1.0) — one event per plug
     return set(d for d in os.listdir("/sys/bus/usb/devices")
-               if re.match(r"^\d+-\d", d))
+               if re.match(r"^\d+-\d+(\.\d+)?$", d))
 
 
 def sysfs(busid, key):
@@ -197,12 +198,13 @@ class CableWidget:
         gear.set_relief(Gtk.ReliefStyle.NONE)
         gear.set_tooltip_text("settings")
         gear.connect("clicked", lambda *_: self.open_settings())
-        top.pack_end(gear, False, False, 0)
         xb = Gtk.Button.new_with_label("✕")
         xb.set_relief(Gtk.ReliefStyle.NONE)
         xb.set_tooltip_text("terminate")
         xb.connect("clicked", lambda *_: Gtk.main_quit())
+        # pack_end: first packed lands rightmost — X always top-right
         top.pack_end(xb, False, False, 0)
+        top.pack_end(gear, False, False, 0)
         box.pack_start(top, False, False, 0)
 
         # status row
@@ -323,11 +325,11 @@ class CableWidget:
     def handle_connect(self, busid):
         self.gen += 1
         gen = self.gen
-        info = enumerate_device(busid)
-        GLib.idle_add(self._show_connect, gen, info)
+        GLib.idle_add(self._show_pending, gen, busid)
 
         def work():
-            self.busy = True
+            info = enumerate_device(busid)
+            GLib.idle_add(self._show_connect, gen, info)
             try:
                 if self.cfg["esptool"] and info["vid"].lower() in ("303a", "10c4", "1a86") and info["tty"]:
                     chip = esptool_test(info["tty"])
@@ -335,9 +337,16 @@ class CableWidget:
                 if info["tty"]:
                     res = serial_speed_test(info["tty"], self.cfg["test_seconds"], self.cfg["baud"])
                     GLib.idle_add(self._show_test, gen, res)
-            finally:
-                self.busy = False
+            except Exception:
+                pass
         threading.Thread(target=work, daemon=True).start()
+        return False
+
+    def _show_pending(self, gen, busid):
+        if gen != self.gen:
+            return False
+        self.clear_fields()
+        self.set_status(AMBER, f"enumerating {busid}…")
         return False
 
     def _show_connect(self, gen, info):
@@ -386,12 +395,12 @@ class CableWidget:
     def poll(self):
         while True:
             now = scan()
+            # no baseline filter: devices present at startup must still react
+            # to unplug/replug — that's the whole point of cable testing
             for busid in sorted(now - self.seen):
-                if busid not in self.baseline:
-                    GLib.idle_add(self.handle_connect, busid)
+                GLib.idle_add(self.handle_connect, busid)
             for busid in sorted(self.seen - now):
-                if busid not in self.baseline:
-                    GLib.idle_add(self.handle_disconnect, busid)
+                GLib.idle_add(self.handle_disconnect, busid)
             self.seen = now
             time.sleep(0.4)
 
