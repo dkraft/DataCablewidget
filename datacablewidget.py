@@ -15,7 +15,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, Gdk, GLib
 
-VERSION = "2.1"
+VERSION = "2.2"
 CFG_DIR = os.path.expanduser("~/.config")
 CFG_PATH = os.path.join(CFG_DIR, "datacablewidget.json")
 LOG = os.path.expanduser("~/datacablewidget.log")
@@ -116,18 +116,22 @@ def enumerate_device(busid):
 
 
 def esptool_test(tty):
-    out = sh(f"esptool --port {tty} --before default_reset chip_id 2>&1")
-    if "Chip is" not in out:
+    # --no-stub: ROM loader, no stub files needed (Debian esptool package is
+    # missing stub_flasher JSONs). Read-only probe — chip_id/flash_id never write.
+    out = sh(f"esptool --port {tty} --no-stub --before default_reset chip_id 2>&1")
+    if "Chip is" not in out and "MAC:" not in out:
         return None
     chip = re.search(r"Chip is (.+)", out)
     feats = re.search(r"Features: (.+)", out)
     mac = re.search(r"MAC: (\S+)", out)
-    flash = sh(f"esptool --port {tty} flash_id 2>&1")
+    crystal = re.search(r"Crystal is (.+)", out)
+    flash = sh(f"esptool --port {tty} --no-stub flash_id 2>&1")
     fsize = re.search(r"Detected flash size: (.+)", flash)
     return {"chip": chip.group(1) if chip else "?",
             "features": feats.group(1) if feats else "?",
             "flash": fsize.group(1) if fsize else "?",
-            "mac": mac.group(1) if mac else "?"}
+            "mac": mac.group(1) if mac else "?",
+            "crystal": crystal.group(1) if crystal else ""}
 
 
 def serial_speed_test(tty, seconds, baud):
@@ -369,8 +373,10 @@ class CableWidget:
             self.set_field("caps", chip["features"])
             self.set_field("flash", chip["flash"])
             self.set_field("mac", chip["mac"])
+            if chip.get("crystal"):
+                self.set_field("event", f"probe ok — {chip['chip']}, {chip['flash']} flash", GREEN)
         else:
-            self.set_field("chip", "esptool FAIL — chip did not respond (marginal cable?)", RED)
+            self.set_field("chip", "esptool FAIL — chip did not respond", RED)
         return False
 
     def _show_test(self, gen, res):
