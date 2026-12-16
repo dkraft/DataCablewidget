@@ -15,7 +15,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, Gdk, GLib
 
-VERSION = "2.4"
+VERSION = "2.5"
 CFG_DIR = os.path.expanduser("~/.config")
 CFG_PATH = os.path.join(CFG_DIR, "datacablewidget.json")
 LOG = os.path.expanduser("~/datacablewidget.log")
@@ -190,8 +190,10 @@ class CableWidget:
                       Gdk.EventMask.BUTTON_RELEASE_MASK |
                       Gdk.EventMask.POINTER_MOTION_MASK)
         eb.connect("button-press-event", self.on_press)
+        eb.connect("motion-notify-event", self.on_motion)
         eb.connect("button-release-event", self.on_release)
         w.add(eb)
+        self._drag = None
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         box.set_border_width(10)
@@ -237,6 +239,8 @@ class CableWidget:
         w.show_all()
         if self.cfg["pos"]:
             w.move(int(self.cfg["pos"][0]), int(self.cfg["pos"][1]))
+        else:
+            w.move(10, 10)  # default: top-left of the screen
         w.connect("configure-event", self.on_configure)
         self._save_id = None
 
@@ -244,15 +248,22 @@ class CableWidget:
         threading.Thread(target=self.watch_kernel, daemon=True).start()
         threading.Thread(target=self.poll, daemon=True).start()
 
-    # ---- window plumbing
+    # ---- window plumbing (manual drag: WM-independent, works under Xwayland)
     def on_press(self, w, ev):
         if ev.button == 1:
-            w.begin_move_drag(1, int(ev.x_root), int(ev.y_root), ev.time)
+            self._drag = (ev.x_root, ev.y_root) + w.get_position()
         elif ev.button == 3:
             Gtk.main_quit()
         return True
 
+    def on_motion(self, w, ev):
+        if self._drag and (ev.state & Gdk.ModifierType.BUTTON1_MASK):
+            x0, y0, wx, wy = self._drag
+            w.move(wx + ev.x_root - x0, wy + ev.y_root - y0)
+        return False
+
     def on_release(self, w, ev):
+        self._drag = None
         self.save_pos()
         return False
 
