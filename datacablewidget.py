@@ -15,7 +15,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, Gdk, GLib
 
-VERSION = "2.2"
+VERSION = "2.3"
 CFG_DIR = os.path.expanduser("~/.config")
 CFG_PATH = os.path.join(CFG_DIR, "datacablewidget.json")
 LOG = os.path.expanduser("~/datacablewidget.log")
@@ -333,16 +333,27 @@ class CableWidget:
 
         def work():
             info = enumerate_device(busid)
+            # tty node can lag the sysfs entry by a beat (udev/driver bind) —
+            # wait for it or the probe silently skips
+            if not info["tty"]:
+                for _ in range(15):
+                    time.sleep(0.2)
+                    info["tty"] = find_tty(busid)
+                    if info["tty"]:
+                        break
             GLib.idle_add(self._show_connect, gen, info)
+            log(f"CONNECT {busid} tty={info['tty']} vid={info['vid']}")
             try:
                 if self.cfg["esptool"] and info["vid"].lower() in ("303a", "10c4", "1a86") and info["tty"]:
                     chip = esptool_test(info["tty"])
+                    log(f"PROBE {busid} -> {chip}")
                     GLib.idle_add(self._show_chip, gen, chip)
                 if info["tty"]:
                     res = serial_speed_test(info["tty"], self.cfg["test_seconds"], self.cfg["baud"])
+                    log(f"SERIAL {busid} -> {res}")
                     GLib.idle_add(self._show_test, gen, res)
-            except Exception:
-                pass
+            except Exception as e:
+                log(f"PROBE ERROR {busid}: {e!r}")
         threading.Thread(target=work, daemon=True).start()
         return False
 
