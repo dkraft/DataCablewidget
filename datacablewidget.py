@@ -15,7 +15,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, Gdk, GLib
 
-VERSION = "2.3"
+VERSION = "2.4"
 CFG_DIR = os.path.expanduser("~/.config")
 CFG_PATH = os.path.join(CFG_DIR, "datacablewidget.json")
 LOG = os.path.expanduser("~/datacablewidget.log")
@@ -76,9 +76,13 @@ def sysfs(busid, key):
 
 
 def find_tty(busid):
+    # /dev/ttyACM0 is a plain device node, not a symlink — map it to its
+    # sysfs USB parent via /sys/class/tty/<name>/device
     for tty in sorted(glob.glob("/dev/ttyACM*") + glob.glob("/dev/ttyUSB*")):
         try:
-            if busid in os.path.realpath(tty):
+            p = os.path.realpath(f"/sys/class/tty/{os.path.basename(tty)}/device")
+            # strict match: /1-1: (interface of this exact device), not /1-10/
+            if f"/{busid}:" in p or p.endswith(f"/{busid}"):
                 return tty
         except OSError:
             pass
