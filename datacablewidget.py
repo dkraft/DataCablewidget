@@ -5,7 +5,7 @@ Sits on top of the desktop, watches the USB bus, and populates its fields
 when a cable is plugged in: device enumeration, esptool chip capabilities,
 serial throughput test. Gear button = settings, X = terminate.
 """
-import os, sys, time, glob, re, json, subprocess, threading
+import os, sys, time, glob, re, json, subprocess, threading, ctypes
 
 os.environ.setdefault("DISPLAY", ":1")
 os.environ.setdefault("XDG_RUNTIME_DIR", "/run/user/1000")
@@ -15,7 +15,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, Gdk, GLib
 
-VERSION = "2.5"
+VERSION = "2.6"
 CFG_DIR = os.path.expanduser("~/.config")
 CFG_PATH = os.path.join(CFG_DIR, "datacablewidget.json")
 LOG = os.path.expanduser("~/datacablewidget.log")
@@ -55,6 +55,98 @@ def log(msg):
     try:
         with open(LOG, "a") as f:
             f.write(line + "\n")
+    except Exception:
+        pass
+
+
+# ---------------- X11 override-redirect ----------------
+# Smithay X WM (cosmic-comp's X11 WM on this Xwayland display) ignores
+# ConfigureWindow move requests for managed windows, so w.move() is dropped
+# and the WM picks the placement. Making the window override-redirect makes
+# the WM ignore it entirely: placement sticks AND w.move() (drag) works.
+#
+# Field order below is the real XSetWindowAttributes(3) layout — note
+# override_redirect is the 13th field (offset 88 on x86_64), AFTER
+# save_under / event_mask / do_not_propagate_mask. Putting it right after
+# backing_pixel (the "obvious" spot) silently writes the wrong bytes.
+class _XSetWindowAttributes(ctypes.Structure):
+    _fields_ = [
+        ("background_pixmap", ctypes.c_ulong),
+        ("background_pixel", ctypes.c_ulong),
+        ("border_pixmap", ctypes.c_ulong),
+        ("border_pixel", ctypes.c_ulong),
+        ("bit_gravity", ctypes.c_int),
+        ("win_gravity", ctypes.c_int),
+        ("backing_store", ctypes.c_int),
+        ("backing_planes", ctypes.c_ulong),
+        ("backing_pixel", ctypes.c_ulong),
+        ("save_under", ctypes.c_int),
+        ("event_mask", ctypes.c_long),
+        ("do_not_propagate_mask", ctypes.c_long),
+        ("override_redirect", ctypes.c_int),
+        ("colormap", ctypes.c_ulong),
+        ("cursor", ctypes.c_ulong),
+    ]
+
+
+_x11_lib = None
+_xdisp = None
+
+
+def _x11():
+    global _x11_lib
+    if _x11_lib is None:
+        x = ctypes.CDLL("libX11.so.6")
+        x.XOpenDisplay.restype = ctypes.c_void_p
+        x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x.XChangeWindowAttributes.restype = ctypes.c_int
+        x.XChangeWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
+                                              ctypes.c_ulong, ctypes.c_void_p]
+        x.XRaiseWindow.restype = ctypes.c_int
+        x.XRaiseWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        x.XFlush.argtypes = [ctypes.c_void_p]
+        _x11_lib = x
+    return _x11_lib
+
+
+def _xdisplay():
+    global _xdisp
+    if _xdisp is None:  # one connection for the life of the widget; XOpenDisplay
+        _xdisp = _x11().XOpenDisplay(os.environ.get("DISPLAY", ":1").encode())
+    return _xdisp
+
+
+def set_override_redirect(widget):
+    """Flip the GTK window to override-redirect so the WM never manages it."""
+    try:
+        win = widget.get_window()
+        if win is None:
+            return False
+        xid = win.get_xid()
+        d = _xdisplay()
+        if not d:
+            return False
+        a = _XSetWindowAttributes()
+        a.override_redirect = 1
+        rc = _x11().XChangeWindowAttributes(d, xid, 512, ctypes.byref(a))  # CWOverrideRedirect
+        _x11().XFlush(d)
+        log(f"override_redirect xid={xid:#x} rc={rc}")
+        return rc == 1
+    except Exception as e:
+        log(f"override_redirect FAILED: {e!r}")
+        return False
+
+
+def raise_window(widget):
+    """Keep-alive-on-top: override-redirect windows get no WM stacking help."""
+    try:
+        win = widget.get_window()
+        if win is None:
+            return
+        d = _xdisplay()
+        if d:
+            _x11().XRaiseWindow(d, win.get_xid())
+            _x11().XFlush(d)
     except Exception:
         pass
 
@@ -184,6 +276,9 @@ class CableWidget:
         w.set_skip_taskbar_hint(True)
         w.set_type_hint(Gdk.WindowTypeHint.UTILITY)
         w.set_resizable(False)
+        # realize fires before map: flip to override-redirect first so the WM
+        # never grabs the window — placement and drag then both work.
+        w.connect("realize", lambda *_: set_override_redirect(w))
 
         eb = Gtk.EventBox()
         eb.add_events(Gdk.EventMask.BUTTON_PRESS_MASK |
@@ -237,10 +332,19 @@ class CableWidget:
         box.pack_start(grid, False, False, 0)
 
         w.show_all()
-        if self.cfg["pos"]:
-            w.move(int(self.cfg["pos"][0]), int(self.cfg["pos"][1]))
-        else:
-            w.move(10, 10)  # default: top-left of the screen
+        # override-redirect was set at realize (pre-map), so the WM never
+        # manages this window. The post-map move below is a plain
+        # ConfigureWindow nothing can veto — placement sticks, and the manual
+        # drag (w.move) works for the same reason.
+        def place():
+            if self.cfg["pos"]:
+                w.move(int(self.cfg["pos"][0]), int(self.cfg["pos"][1]))
+            else:
+                w.move(10, 10)  # default: top-left of the screen
+            raise_window(w)
+            log(f"placed at {w.get_position()}")
+            return False
+        GLib.timeout_add(200, place)
         w.connect("configure-event", self.on_configure)
         self._save_id = None
 
@@ -249,9 +353,13 @@ class CableWidget:
         threading.Thread(target=self.poll, daemon=True).start()
 
     # ---- window plumbing (manual drag: WM-independent, works under Xwayland)
+    # The drag must move the toplevel window (self.win), not the EventBox that
+    # receives the events — Gtk.Widget has no move()/get_position(), only
+    # Gtk.Window does, so the old w.move() on the EventBox was a no-op/attr error.
     def on_press(self, w, ev):
+        raise_window(self.win)
         if ev.button == 1:
-            self._drag = (ev.x_root, ev.y_root) + w.get_position()
+            self._drag = (ev.x_root, ev.y_root) + self.win.get_position()
         elif ev.button == 3:
             Gtk.main_quit()
         return True
@@ -259,12 +367,13 @@ class CableWidget:
     def on_motion(self, w, ev):
         if self._drag and (ev.state & Gdk.ModifierType.BUTTON1_MASK):
             x0, y0, wx, wy = self._drag
-            w.move(wx + ev.x_root - x0, wy + ev.y_root - y0)
+            self.win.move(wx + ev.x_root - x0, wy + ev.y_root - y0)
         return False
 
     def on_release(self, w, ev):
+        if self._drag:
+            self.save_pos()
         self._drag = None
-        self.save_pos()
         return False
 
     def on_configure(self, *_):
