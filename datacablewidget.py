@@ -1,34 +1,57 @@
 #!/usr/bin/env python3
-"""DataCablewidget — sit on 3541pop, plug cables into the ESP32CAN board, get a popup.
+"""DataCablewidget — persistent USB cable-test widget, llmWidget style.
 
-On every USB connect:
-  - enumerates the device (VID:PID, product, USB speed, interfaces, driver, tty)
-  - runs esptool chip detection (if it's an ESP32-family chip)
-  - runs a serial throughput test (reset + capture, bytes/sec)
-  - pops a zenity widget with all of it
-
-On disconnect: logs + popup that the cable was pulled.
-
-Bad cable behaviour:
-  - charge-only cable  -> device never enumerates -> nothing pops (that IS the result)
-  - flaky/marginal     -> enumeration errors or failed tests pop as FAIL
+Sits on top of the desktop, watches the USB bus, and populates its fields
+when a cable is plugged in: device enumeration, esptool chip capabilities,
+serial throughput test. Gear button = settings, X = terminate.
 """
-import os, sys, time, glob, re, subprocess, threading
+import os, sys, time, glob, re, json, subprocess, threading
 
 os.environ.setdefault("DISPLAY", ":1")
 os.environ.setdefault("XDG_RUNTIME_DIR", "/run/user/1000")
 os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
 
-LOG = os.path.expanduser("~/datacablewidget.log")
-POLL = 0.4
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
 
-# devices present at startup are the laptop's internals — ignore them
-BASELINE = set()
+VERSION = "2.0"
+CFG_DIR = os.path.expanduser("~/.config")
+CFG_PATH = os.path.join(CFG_DIR, "datacablewidget.json")
+LOG = os.path.expanduser("~/datacablewidget.log")
+
+GREEN, RED, AMBER, DIM = "#5fd38d", "#ff6b6b", "#ffcc66", "#8a8f98"
+
+CSS = b"""
+window { background: rgba(24,26,32,0.96); color: #e6e6e6; border: 1px solid #444; border-radius: 6px; }
+label { font-family: monospace; font-size: 10pt; }
+button { padding: 0 6px; min-height: 0; min-width: 0; border: none; background: none; color: #8a8f98; font-size: 11pt; }
+button:hover { color: #e6e6e6; }
+"""
+
+
+def load_cfg():
+    c = {}
+    try:
+        with open(CFG_PATH) as f:
+            c = json.load(f)
+    except Exception:
+        pass
+    c.setdefault("test_seconds", 3)
+    c.setdefault("baud", 115200)
+    c.setdefault("esptool", True)
+    c.setdefault("pos", None)
+    return c
+
+
+def save_cfg(c):
+    os.makedirs(CFG_DIR, exist_ok=True)
+    with open(CFG_PATH, "w") as f:
+        json.dump(c, f)
 
 
 def log(msg):
     line = f"[{time.strftime('%H:%M:%S')}] {msg}"
-    print(line, flush=True)
     try:
         with open(LOG, "a") as f:
             f.write(line + "\n")
@@ -36,28 +59,7 @@ def log(msg):
         pass
 
 
-def popup(text, title="DataCablewidget", seconds=25):
-    def run():
-        try:
-            p = subprocess.Popen(
-                ["zenity", "--info", "--title=" + title, "--width=620",
-                 "--text=" + text],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            time.sleep(seconds)
-            if p.poll() is None:
-                p.terminate()
-        except Exception as e:
-            log(f"popup failed: {e}")
-    threading.Thread(target=run, daemon=True).start()
-
-
-def sh(cmd, timeout=40):
-    try:
-        return subprocess.run(cmd, shell=True, capture_output=True,
-                              text=True, timeout=timeout).stdout
-    except Exception:
-        return ""
-
+# ---------------- backend ----------------
 
 def scan():
     return set(d for d in os.listdir("/sys/bus/usb/devices")
@@ -82,67 +84,58 @@ def find_tty(busid):
     return None
 
 
+def sh(cmd, timeout=60):
+    try:
+        return subprocess.run(cmd, shell=True, capture_output=True,
+                              text=True, timeout=timeout).stdout
+    except Exception:
+        return ""
+
+
 def enumerate_device(busid):
-    """Full device + capability enumeration. Returns (report_text, tty)."""
+    """Quick sysfs + lsusb enumeration. Returns dict of fields."""
     vid = sysfs(busid, "idVendor")
     pid = sysfs(busid, "idProduct")
-    prod = sysfs(busid, "product")
-    manuf = sysfs(busid, "manufacturer")
+    prod = sysfs(busid, "product") or "USB device"
+    manuf = sysfs(busid, "manufacturer") or "?"
     speed = sysfs(busid, "speed")
-    tty = find_tty(busid)
-
     spd = {"480": "480M high-speed", "12": "12M full-speed",
            "1.5": "1.5M low-speed"}.get(speed, f"{speed}M")
-
-    lines = [f"<b>{prod or 'USB device'}</b>  ({manuf or 'unknown vendor'})",
-             f"VID:PID  {vid}:{pid}    port  {busid}",
-             f"USB speed  {spd}",
-             f"serial     {tty or 'none'}"]
-
-    # interfaces + driver from lsusb
+    tty = find_tty(busid)
+    drv = ""
     bus, dev = busid.split("-")
-    v = sh(f"lsusb -s {bus}:{dev} -v 2>/dev/null")
-    for m in re.finditer(r"Interface (\d+:\d+).*?bInterfaceClass\s+\d+\s+(.+)", v):
-        lines.append(f"iface      {m.group(1)}  {m.group(2).strip()}")
-    t = sh("lsusb -t 2>/dev/null")
+    t = sh("lsusb -t 2>/dev/null", 10)
     for line in t.splitlines():
         if busid in line:
             m = re.search(r"Driver=(\S+)", line)
             if m:
-                lines.append(f"driver     {m.group(1)}")
-    return "\n".join(lines), tty
+                drv = m.group(1)
+    return {"name": prod, "manuf": manuf, "vid": vid, "pid": pid,
+            "port": busid, "speed": spd, "tty": tty, "driver": drv}
 
 
 def esptool_test(tty):
-    """Chip capability enumeration via esptool."""
-    out = sh(f"esptool --port {tty} --before default_reset chip_id 2>&1", timeout=60)
+    out = sh(f"esptool --port {tty} --before default_reset chip_id 2>&1")
     if "Chip is" not in out:
-        return None, out
+        return None
     chip = re.search(r"Chip is (.+)", out)
     feats = re.search(r"Features: (.+)", out)
     mac = re.search(r"MAC: (\S+)", out)
-    flash = sh(f"esptool --port {tty} flash_id 2>&1", timeout=60)
+    flash = sh(f"esptool --port {tty} flash_id 2>&1")
     fsize = re.search(r"Detected flash size: (.+)", flash)
-    lines = []
-    if chip:
-        lines.append(f"chip       {chip.group(1)}")
-    if feats:
-        lines.append(f"features   {feats.group(1)}")
-    if fsize:
-        lines.append(f"flash      {fsize.group(1)}")
-    if mac:
-        lines.append(f"MAC        {mac.group(1)}")
-    return "\n".join(lines), out
+    return {"chip": chip.group(1) if chip else "?",
+            "features": feats.group(1) if feats else "?",
+            "flash": fsize.group(1) if fsize else "?",
+            "mac": mac.group(1) if mac else "?"}
 
 
-def serial_speed_test(tty, seconds=3):
-    """Reset the board, capture serial output, measure throughput."""
+def serial_speed_test(tty, seconds, baud):
     try:
         import serial
     except ImportError:
-        return "serial     pyserial not installed — skipped"
+        return "pyserial not installed — skipped"
     try:
-        s = serial.Serial(tty, 115200, timeout=0.1)
+        s = serial.Serial(tty, baud, timeout=0.1)
         s.setDTR(False)
         s.setRTS(True)
         time.sleep(0.1)
@@ -152,73 +145,275 @@ def serial_speed_test(tty, seconds=3):
         while time.time() - t0 < seconds:
             n += len(s.read(4096))
         s.close()
-        rate = n / seconds
         if n == 0:
-            return f"serial     0 bytes in {seconds}s — no output (idle firmware or dead data lines)"
-        return f"serial     {n} bytes in {seconds}s ({rate:.0f} B/s) — data lines OK"
+            return f"0 bytes in {seconds}s — idle firmware or dead data lines"
+        return f"{n} bytes in {seconds}s ({n / seconds:.0f} B/s) — data lines OK"
     except Exception as e:
-        return f"serial     FAIL: {e}"
+        return f"FAIL: {e}"
 
 
-def handle_connect(busid):
-    log(f"CONNECT {busid}")
-    report, tty = enumerate_device(busid)
-    text = report
+# ---------------- widget ----------------
 
-    # ESP32-family? (Espressif native USB, CP210x, CH340) run chip enumeration
-    vid = sysfs(busid, "idVendor").lower()
-    if vid in ("303a", "10c4", "1a86") and tty:
-        chip, raw = esptool_test(tty)
+class CableWidget:
+    def __init__(self):
+        self.cfg = load_cfg()
+        self.gen = 0
+        self.busy = False
+        self.baseline = scan()
+        self.seen = set(self.baseline)
+
+        prov = Gtk.CssProvider()
+        prov.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        w = Gtk.Window()
+        self.win = w
+        w.set_decorated(False)
+        w.set_keep_above(True)
+        w.set_accept_focus(False)
+        w.set_skip_taskbar_hint(True)
+        w.set_type_hint(Gdk.WindowTypeHint.UTILITY)
+        w.set_resizable(False)
+
+        eb = Gtk.EventBox()
+        eb.add_events(Gdk.EventMask.BUTTON_PRESS_MASK |
+                      Gdk.EventMask.BUTTON_RELEASE_MASK |
+                      Gdk.EventMask.POINTER_MOTION_MASK)
+        eb.connect("button-press-event", self.on_press)
+        eb.connect("button-release-event", self.on_release)
+        w.add(eb)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        box.set_border_width(10)
+        eb.add(box)
+
+        # title row: name + gear + X
+        top = Gtk.Box(spacing=0)
+        t = Gtk.Label(xalign=0)
+        t.set_markup(f'<b>DataCablewidget</b> <span foreground="{DIM}">v{VERSION}</span>')
+        top.pack_start(t, False, False, 0)
+        gear = Gtk.Button.new_with_label("⚙")
+        gear.set_relief(Gtk.ReliefStyle.NONE)
+        gear.set_tooltip_text("settings")
+        gear.connect("clicked", lambda *_: self.open_settings())
+        top.pack_end(gear, False, False, 0)
+        xb = Gtk.Button.new_with_label("✕")
+        xb.set_relief(Gtk.ReliefStyle.NONE)
+        xb.set_tooltip_text("terminate")
+        xb.connect("clicked", lambda *_: Gtk.main_quit())
+        top.pack_end(xb, False, False, 0)
+        box.pack_start(top, False, False, 0)
+
+        # status row
+        self.status = Gtk.Label(xalign=0)
+        self.status.set_markup(f'<span foreground="{DIM}">●</span> waiting — plug a cable in')
+        box.pack_start(self.status, False, False, 0)
+
+        # fields
+        self.rows = {}
+        grid = Gtk.Grid(column_spacing=10, row_spacing=1)
+        n = 0
+        for key in ("device", "usb", "serial", "chip", "caps", "flash", "mac", "test", "event"):
+            k = Gtk.Label(xalign=0)
+            k.set_markup(f'<span foreground="{DIM}">{key:6s}</span>')
+            v = Gtk.Label(xalign=0)
+            grid.attach(k, 0, n, 1, 1)
+            grid.attach(v, 1, n, 1, 1)
+            self.rows[key] = v
+            n += 1
+        box.pack_start(grid, False, False, 0)
+
+        w.show_all()
+        if self.cfg["pos"]:
+            w.move(int(self.cfg["pos"][0]), int(self.cfg["pos"][1]))
+        w.connect("configure-event", self.on_configure)
+        self._save_id = None
+
+        log(f"DataCablewidget v{VERSION} up. Baseline: {sorted(self.baseline)}")
+        threading.Thread(target=self.watch_kernel, daemon=True).start()
+        threading.Thread(target=self.poll, daemon=True).start()
+
+    # ---- window plumbing
+    def on_press(self, w, ev):
+        if ev.button == 1:
+            w.begin_move_drag(1, int(ev.x_root), int(ev.y_root), ev.time)
+        elif ev.button == 3:
+            Gtk.main_quit()
+        return True
+
+    def on_release(self, w, ev):
+        self.save_pos()
+        return False
+
+    def on_configure(self, *_):
+        if self._save_id:
+            GLib.source_remove(self._save_id)
+        self._save_id = GLib.timeout_add(800, self.save_pos)
+        return False
+
+    def save_pos(self):
+        self._save_id = None
+        x, y = self.win.get_position()
+        if self.cfg.get("pos") != [x, y]:
+            self.cfg["pos"] = [x, y]
+            save_cfg(self.cfg)
+        return False
+
+    # ---- field updates (must run on GTK thread)
+    def set_status(self, dot_color, text):
+        self.status.set_markup(
+            f'<span foreground="{dot_color}">●</span> ' + GLib.markup_escape_text(text))
+
+    def set_field(self, key, text, color=None):
+        text = GLib.markup_escape_text(text) if text else ""
+        if color:
+            text = f'<span foreground="{color}">{text}</span>'
+        self.rows[key].set_markup(text)
+
+    def clear_fields(self):
+        for v in self.rows.values():
+            v.set_markup("")
+
+    def event(self, msg):
+        self.set_field("event", msg, DIM)
+        log(msg)
+
+    # ---- settings dialog
+    def open_settings(self):
+        dlg = Gtk.Dialog(title="DataCablewidget settings",
+                         transient_for=self.win, modal=True)
+        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dlg.add_button("Save", Gtk.ResponseType.OK)
+        box = dlg.get_content_area()
+        box.set_spacing(6)
+        box.set_border_width(10)
+
+        def row(label, widget):
+            b = Gtk.Box(spacing=8)
+            l = Gtk.Label(label=label, xalign=0)
+            b.pack_start(l, False, False, 0)
+            b.pack_start(widget, True, True, 0)
+            box.pack_start(b, False, False, 0)
+
+        e_sec = Gtk.Entry(text=str(self.cfg["test_seconds"]))
+        e_baud = Gtk.Entry(text=str(self.cfg["baud"]))
+        ck = Gtk.CheckButton(label="run esptool chip enumeration")
+        ck.set_active(bool(self.cfg["esptool"]))
+        row("serial test seconds", e_sec)
+        row("baud", e_baud)
+        row("", ck)
+        dlg.show_all()
+        r = dlg.run()
+        if r == Gtk.ResponseType.OK:
+            try:
+                self.cfg["test_seconds"] = max(1, int(e_sec.get_text()))
+            except ValueError:
+                pass
+            try:
+                self.cfg["baud"] = int(e_baud.get_text())
+            except ValueError:
+                pass
+            self.cfg["esptool"] = ck.get_active()
+            save_cfg(self.cfg)
+            self.event("settings saved")
+        dlg.destroy()
+
+    # ---- device handling
+    def handle_connect(self, busid):
+        self.gen += 1
+        gen = self.gen
+        info = enumerate_device(busid)
+        GLib.idle_add(self._show_connect, gen, info)
+
+        def work():
+            self.busy = True
+            try:
+                if self.cfg["esptool"] and info["vid"].lower() in ("303a", "10c4", "1a86") and info["tty"]:
+                    chip = esptool_test(info["tty"])
+                    GLib.idle_add(self._show_chip, gen, chip)
+                if info["tty"]:
+                    res = serial_speed_test(info["tty"], self.cfg["test_seconds"], self.cfg["baud"])
+                    GLib.idle_add(self._show_test, gen, res)
+            finally:
+                self.busy = False
+        threading.Thread(target=work, daemon=True).start()
+        return False
+
+    def _show_connect(self, gen, info):
+        if gen != self.gen:
+            return False
+        self.clear_fields()
+        self.set_status(GREEN, f"{info['name']} connected")
+        self.set_field("device", f"{info['name']} ({info['manuf']})")
+        self.set_field("usb", f"{info['vid']}:{info['pid']}  port {info['port']}  {info['speed']}"
+                        + (f"  drv {info['driver']}" if info["driver"] else ""))
+        self.set_field("serial", info["tty"] or "none")
+        self.event(f"CONNECT {info['port']} {info['name']}")
+        return False
+
+    def _show_chip(self, gen, chip):
+        if gen != self.gen:
+            return False
         if chip:
-            text += "\n" + chip
+            self.set_field("chip", chip["chip"])
+            self.set_field("caps", chip["features"])
+            self.set_field("flash", chip["flash"])
+            self.set_field("mac", chip["mac"])
         else:
-            text += "\nesptool    FAIL — chip did not respond (marginal cable?)"
-            log(f"  esptool failed on {tty}")
+            self.set_field("chip", "esptool FAIL — chip did not respond (marginal cable?)", RED)
+        return False
 
-    if tty:
-        text += "\n" + serial_speed_test(tty)
+    def _show_test(self, gen, res):
+        if gen != self.gen:
+            return False
+        color = GREEN if "OK" in res else (RED if "FAIL" in res or "0 bytes" in res else AMBER)
+        self.set_field("test", res, color)
+        return False
 
-    popup(text)
-    log("  " + text.replace("\n", " | "))
+    def handle_disconnect(self, busid):
+        self.gen += 1
+        GLib.idle_add(self._show_disconnect, busid)
+        return False
 
+    def _show_disconnect(self, busid):
+        self.clear_fields()
+        self.set_status(DIM, "cable pulled — waiting")
+        self.event(f"DISCONNECT {busid}")
+        return False
 
-def watch_kernel_errors():
-    """Surface enumeration failures (descriptor read errors = bad cable)."""
-    p = subprocess.Popen(
-        ["journalctl", "-k", "-f", "-n", "0", "--no-pager"],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    for line in p.stdout:
-        if re.search(r"error (-\d+)|device descriptor read|cannot enable|overflow", line):
-            log(f"KERNEL {line.strip()}")
-            if "error" in line or "descriptor" in line:
-                popup(f"<b>USB enumeration problem</b>\n\n{line.strip()}\n\n"
-                      "Likely a bad/marginal cable or power issue.",
-                      title="DataCablewidget FAIL")
+    # ---- watchers
+    def poll(self):
+        while True:
+            now = scan()
+            for busid in sorted(now - self.seen):
+                if busid not in self.baseline:
+                    GLib.idle_add(self.handle_connect, busid)
+            for busid in sorted(self.seen - now):
+                if busid not in self.baseline:
+                    GLib.idle_add(self.handle_disconnect, busid)
+            self.seen = now
+            time.sleep(0.4)
+
+    def watch_kernel(self):
+        p = subprocess.Popen(["journalctl", "-k", "-f", "-n", "0", "--no-pager"],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        if not p.stdout:
+            return
+        for line in p.stdout:
+            if re.search(r"error (-\d+)|device descriptor read|cannot enable|overflow", line):
+                log(f"KERNEL {line.strip()}")
+                GLib.idle_add(self._show_kernel, line.strip())
+
+    def _show_kernel(self, line):
+        self.set_status(RED, "USB enumeration problem")
+        self.set_field("event", line[:80], RED)
+        return False
 
 
 def main():
-    BASELINE.update(scan())
-    log(f"DataCablewidget up. Baseline (ignored): {sorted(BASELINE)}")
-    log("Plug a cable into the ESP32CAN board — a widget will pop with device info + tests.")
-    popup("DataCablewidget is running.\n\nPlug a cable into the ESP32CAN board.\n"
-          "A widget will pop with device enumeration + speed tests.\n\n"
-          "Nothing pops = charge-only cable or bad connection.",
-          title="DataCablewidget", seconds=15)
-
-    threading.Thread(target=watch_kernel_errors, daemon=True).start()
-
-    seen = set(BASELINE)
-    while True:
-        now = scan()
-        for busid in sorted(now - seen):
-            handle_connect(busid)
-        for busid in sorted(seen - now):
-            if busid not in BASELINE:
-                log(f"DISCONNECT {busid}")
-                popup(f"<b>Cable pulled</b>\n\nport {busid} went away.",
-                      title="DataCablewidget", seconds=8)
-        seen = now
-        time.sleep(POLL)
+    CableWidget()
+    Gtk.main()
 
 
 if __name__ == "__main__":
